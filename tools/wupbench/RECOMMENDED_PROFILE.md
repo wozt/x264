@@ -41,3 +41,22 @@ kbps{2000,4000}, heavy scenes noise/video/motion — 24 cells):
 
 To apply in libwupstream: set `i_subme=1` and `i_aq_mode=0` in the
 x264 param table (DRH patch / wupstream.c), gated to the Pi4 profile.
+
+## Build-flag experiments (Pi4, unthrottled t4, video/noise scenes)
+
+| build | fps video | fps noise | cpu | bitstream |
+|---|---|---|---|---|
+| `-mcpu=cortex-a72 -mtune=cortex-a72` (current) | 156-158 | 140-142 | ~300% | ref |
+| + PGO (`-fprofile-use`) | 158.9 | 141.8 | -2-3% | **differs** (FP reassoc. under -ffast-math) |
+| + LTO (`-flto=auto`) | 156.4 | 140.4 | identical | differs |
+
+- PGO: ~1% fps / ~2-3% cpu, but changes RD decisions (not bit-identical)
+  and needs a 2-stage instrumented build in libwupstream — poor ROI.
+- LTO: zero measurable gain — x264 is dominated by hand-written NEON
+  asm which LTO cannot improve.
+- Remaining C hotspots are orchestration (`macroblock_cache_load` ~4.3%,
+  `cache_save` ~2.3%, `slicetype_mb_cost` ~2.6%, `probe_skip` ~1.5%) —
+  all feed decisions consumed by ratecontrol; skipping them changes
+  the bitstream (verified via WUPBENCH_DEBUG nal_hash).
+- `wupstream_frame` RGB->I420 scalar loop only runs on the X11/BGRA
+  path; KMS capture already converts on the GPU (yuv_setup shader).
