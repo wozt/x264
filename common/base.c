@@ -989,6 +989,8 @@ REALIGN_STACK int x264_param_parse( x264_param_t *p, const char *name, const cha
     }
     OPT("bluray-compat")
         p->b_bluray_compat = atobool(value);
+    OPT("drh-mode")
+        p->b_drh_mode = atobool(value);
     OPT("avcintra-class")
         p->i_avcintra_class = atoi(value);
     OPT("avcintra-flavor")
@@ -1481,6 +1483,8 @@ char *x264_param2string( x264_param_t *p, int b_res )
     s += sprintf( s, " decimate=%d", p->analyse.b_dct_decimate );
     s += sprintf( s, " interlaced=%s", p->b_interlaced ? p->b_tff ? "tff" : "bff" : p->b_fake_interlaced ? "fake" : "0" );
     s += sprintf( s, " bluray_compat=%d", p->b_bluray_compat );
+    if( p->b_drh_mode )
+        s += sprintf( s, " drh_mode=1" );
     if( p->b_stitchable )
         s += sprintf( s, " stitchable=%d", p->b_stitchable );
 

@@ -1385,6 +1385,7 @@ static int validate_parameters( x264_t *h, int b_open )
     BOOLIFY( b_fake_interlaced );
     BOOLIFY( b_open_gop );
     BOOLIFY( b_bluray_compat );
+    BOOLIFY( b_drh_mode );
     BOOLIFY( b_stitchable );
     BOOLIFY( b_full_recon );
     BOOLIFY( b_opencl );
@@ -2786,9 +2787,13 @@ static intptr_t slice_write( x264_t *h )
     h->mb.i_mb_xy = h->sh.i_first_mb;
     h->sh.i_qp = x264_ratecontrol_mb_qp( h );
     h->sh.i_qp = SPEC_QP( h->sh.i_qp );
+    if( h->param.b_drh_mode )
+        h->sh.i_qp = 32 + QP_BD_OFFSET;              /* GamePad: slice QP fixed, mb_qp_delta carries the rest */
     h->sh.i_qp_delta = h->sh.i_qp - h->pps->i_pic_init_qp;
 
-    slice_header_write( &h->out.bs, &h->sh, h->i_nal_ref_idc );
+    /* GamePad (DRC) decoder: the slice data follows the NAL header directly */
+    if( !h->param.b_drh_mode )
+        slice_header_write( &h->out.bs, &h->sh, h->i_nal_ref_idc );
     if( h->param.b_cabac )
     {
         /* alignment needed */

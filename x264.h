@@ -368,6 +368,7 @@ typedef struct x264_param_t
     int         i_bframe_pyramid;   /* Keep some B-frames as references: 0=off, 1=strict hierarchical, 2=normal */
     int         b_open_gop;
     int         b_bluray_compat;
+    int         b_drh_mode;         /* Wii U GamePad (DRC) decoder: no slice header, slice QP 32, no planar prediction */
     int         i_avcintra_class;
     int         i_avcintra_flavor;
 

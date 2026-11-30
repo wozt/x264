@@ -621,14 +621,23 @@ static void mb_analyse_intra_chroma( x264_t *h, x264_mb_analysis_t *a )
         int satdu[4], satdv[4];
         h->pixf.intra_mbcmp_x3_chroma( h->mb.pic.p_fenc[1], h->mb.pic.p_fdec[1], satdu );
         h->pixf.intra_mbcmp_x3_chroma( h->mb.pic.p_fenc[2], h->mb.pic.p_fdec[2], satdv );
-        h->predict_chroma[I_PRED_CHROMA_P]( h->mb.pic.p_fdec[1] );
-        h->predict_chroma[I_PRED_CHROMA_P]( h->mb.pic.p_fdec[2] );
-        satdu[I_PRED_CHROMA_P] = h->pixf.mbcmp[chromapix]( h->mb.pic.p_fenc[1], FENC_STRIDE, h->mb.pic.p_fdec[1], FDEC_STRIDE );
-        satdv[I_PRED_CHROMA_P] = h->pixf.mbcmp[chromapix]( h->mb.pic.p_fenc[2], FENC_STRIDE, h->mb.pic.p_fdec[2], FDEC_STRIDE );
+        /* DRH: the GamePad decoder cannot decode planar prediction */
+        if( !h->param.b_drh_mode )
+        {
+            h->predict_chroma[I_PRED_CHROMA_P]( h->mb.pic.p_fdec[1] );
+            h->predict_chroma[I_PRED_CHROMA_P]( h->mb.pic.p_fdec[2] );
+            satdu[I_PRED_CHROMA_P] = h->pixf.mbcmp[chromapix]( h->mb.pic.p_fenc[1], FENC_STRIDE, h->mb.pic.p_fdec[1], FDEC_STRIDE );
+            satdv[I_PRED_CHROMA_P] = h->pixf.mbcmp[chromapix]( h->mb.pic.p_fenc[2], FENC_STRIDE, h->mb.pic.p_fdec[2], FDEC_STRIDE );
+        }
 
         for( ; *predict_mode >= 0; predict_mode++ )
         {
             int i_mode = *predict_mode;
+            if( h->param.b_drh_mode && i_mode == I_PRED_CHROMA_P )
+            {
+                a->i_satd_chroma_dir[i_mode] = COST_MAX;
+                continue;
+            }
             int i_satd = satdu[i_mode] + satdv[i_mode] + a->i_lambda * bs_size_ue( i_mode );
 
             a->i_satd_chroma_dir[i_mode] = i_satd;
@@ -641,6 +650,11 @@ static void mb_analyse_intra_chroma( x264_t *h, x264_mb_analysis_t *a )
         {
             int i_satd;
             int i_mode = *predict_mode;
+            if( h->param.b_drh_mode && i_mode == I_PRED_CHROMA_P )
+            {
+                a->i_satd_chroma_dir[i_mode] = COST_MAX;
+                continue;
+            }
 
             /* we do the prediction */
             if( h->mb.b_lossless )
@@ -706,7 +720,8 @@ static void mb_analyse_intra( x264_t *h, x264_mb_analysis_t *a, int i_satd_inter
             COPY2_IF_LT( a->i_satd_i16x16, a->i_satd_i16x16_dir[2], a->i_predict16x16, 2 );
 
             /* Plane is expensive, so don't check it unless one of the previous modes was useful. */
-            if( a->i_satd_i16x16 <= i16x16_thresh )
+            a->i_satd_i16x16_dir[I_PRED_16x16_P] = COST_MAX;
+            if( !h->param.b_drh_mode && a->i_satd_i16x16 <= i16x16_thresh )
             {
                 h->predict_16x16[I_PRED_16x16_P]( p_dst );
                 a->i_satd_i16x16_dir[I_PRED_16x16_P] = h->pixf.mbcmp[PIXEL_16x16]( p_src, FENC_STRIDE, p_dst, FDEC_STRIDE );
@@ -720,6 +735,11 @@ static void mb_analyse_intra( x264_t *h, x264_mb_analysis_t *a, int i_satd_inter
             {
                 int i_satd;
                 int i_mode = *predict_mode;
+                if( h->param.b_drh_mode && i_mode == I_PRED_16x16_P )
+                {
+                    a->i_satd_i16x16_dir[i_mode] = COST_MAX;
+                    continue;
+                }
 
                 if( h->mb.b_lossless )
                     x264_predict_lossless_16x16( h, 0, i_mode );
@@ -1030,6 +1050,8 @@ static void intra_rd_refine( x264_t *h, x264_mb_analysis_t *a )
             int i_mode = *predict_mode;
             if( i_mode == old_pred_mode || a->i_satd_i16x16_dir[i_mode] > i_thresh )
                 continue;
+            if( h->param.b_drh_mode && i_mode == I_PRED_16x16_P )
+                continue;
             h->mb.i_intra16x16_pred_mode = i_mode;
             i_satd = rd_cost_mb( h, a->i_lambda2 );
             COPY2_IF_LT( i_best, i_satd, a->i_predict16x16, i_mode );
@@ -1049,6 +1071,8 @@ static void intra_rd_refine( x264_t *h, x264_mb_analysis_t *a )
             for( i_max = 0; *predict_mode >= 0; predict_mode++ )
             {
                 int i_mode = *predict_mode;
+                if( h->param.b_drh_mode && i_mode == I_PRED_CHROMA_P )
+                    continue;
                 if( a->i_satd_chroma_dir[i_mode] < i_thresh && i_mode != a->i_predict8x8chroma )
                     predict_mode_sorted[i_max++] = i_mode;
             }
