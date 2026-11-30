@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WUP x264 encoder — Pi 4 benchmark tracker</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --border: #2a2f3a;
+    --fg: #e6e9ef; --dim: #9aa3b2; --accent: #4da3ff;
+    --good: #3fb950; --warn: #d29922; --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; color: var(--dim); font-weight: 600;
+       margin: 28px 0 10px; text-transform: uppercase; letter-spacing: .06em; }
+  .sub { color: var(--dim); margin-bottom: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border);
+          border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--border); }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { color: var(--dim); font-weight: 600; font-size: 12px;
+             text-transform: uppercase; letter-spacing: .05em; }
+  tbody tr:last-child td { border-bottom: none; }
+  td.scene { font-weight: 600; }
+  .fps { font-variant-numeric: tabular-nums; font-weight: 700; }
+  .sub-m { color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .ok  { color: var(--good); }
+  .warn{ color: var(--warn); }
+  .bad { color: var(--bad); }
+  .bar { height: 8px; border-radius: 4px; background: var(--border);
+         overflow: hidden; min-width: 90px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .bar > i.good { background: var(--good); }
+  .bar > i.warn { background: var(--warn); }
+  .bar > i.bad  { background: var(--bad); }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; margin: 10px 0 0;
+            color: var(--dim); font-size: 12px; }
+  .legend b { color: var(--fg); }
+  .note { color: var(--dim); font-size: 12px; margin-top: 8px; }
+  code { background: #0b0d10; border: 1px solid var(--border); border-radius: 4px;
+         padding: 1px 5px; font-size: 12px; }
+  .pending { color: var(--warn); font-style: italic; }
+</style>
+</head>
+<body>
+<main>
+  <h1>WUP x264 encoder — Raspberry Pi 4 benchmark</h1>
+  <div class="sub">
+    Target: 854×480 I420, 59.94 fps, GamePad-compatible DRH bitstream,
+    <code>veryfast+zerolatency</code>, CABAC, High profile, CRF 23 / VBV 6000 kbps.
+    Encoder: <code>wup-x264</code> (videolan @ b35605ace + drh-mode patch).
+    Metric that matters: sustained encode fps per scene (goal ≥ 60) and CPU%.
+  </div>
+
+  <h2>Encoder configurations</h2>
+  <div class="card">
+    <table id="configs">
+      <thead><tr>
+        <th>Configuration</th><th>Source</th><th>x264 params</th><th>Build flags</th>
+      </tr></thead>
+      <tbody id="config-body"></tbody>
+    </table>
+    <div class="legend">
+      <span><b>fps</b> = sustained encode throughput (want ≥ 60)</span>
+      <span><b>p99 ms</b> = submit→output latency, 99th percentile</span>
+      <span><b>cpu%</b> = process CPU during encode</div>
+  </div>
+
+  <h2>Results — Pi 4 (Cortex-A72, 4 cores)</h2>
+  <div class="card">
+    <table id="results">
+      <thead><tr>
+        <th>Scene</th><th>Baseline<br>(videolan+DRH)</th><th>wup-baseline<br>(fork, no opts)</th>
+        <th>fork + threads=4</th><th>fork + threads=8</th>
+      </tr></thead>
+      <tbody id="result-body"></tbody>
+    </table>
+    <div class="note" id="run-info"></div>
+  </div>
+
+  <h2>Throughput vs 60 fps target</h2>
+  <div class="card" id="chart"></div>
+
+  <h2>Methodology</h2>
+  <div class="card sub" style="font-size:13px">
+    <code>tools/wupbench.c</code> feeds synthetic I420 scenes
+    (still / desktop / scroll / motion / noise / video) through the encoder
+    with the exact libwupstream parameter set. Latency = wall time between
+    submitting frame N and receiving its bitstream (<code>out.i_pts</code>).
+    Reproduce: <code>./configure --enable-static --disable-cli
+    --disable-opencl --bit-depth=8 && make libx264.a &&
+    cc -O2 -I. tools/wupbench.c libx264.a -lm -lpthread -o wupbench &&
+    ./wupbench all 300 &lt;threads&gt; 23 6000</code>
+  </div>
+</main>
+
+<script>
+/* ---- benchmark data --------------------------------------------------
+ * Each run: { cfg: <config key>, scene: <name>, fps, p99, cpu, mbit,
+ *             date, note? }
+ * Config keys: baseline | fork | fork-t4 | fork-t8 | fork-opt…
+ *--------------------------------------------------------------------- */
+const RUNS = [
+  // Pi 4, wup-baseline branch, default configure flags
+  // (-O3 -ffast-math -fno-tree-vectorize), 2026-11-30
+  { cfg:"fork-t4", scene:"still",   fps:115.0, p99:0.06, cpu:162, mbit:0.02 },
+  { cfg:"fork-t4", scene:"desktop", fps:100.3, p99:0.06, cpu:169, mbit:1.20 },
+  { cfg:"fork-t4", scene:"scroll",  fps: 93.8, p99:0.07, cpu:176, mbit:0.30 },
+  { cfg:"fork-t4", scene:"motion",  fps: 38.2, p99:0.11, cpu:136, mbit:0.46 },
+  { cfg:"fork-t4", scene:"noise",   fps: 52.8, p99:0.11, cpu:192, mbit:4.43 },
+  { cfg:"fork-t4", scene:"video",   fps: 32.5, p99:0.16, cpu:129, mbit:0.87 },
+];
+
+const CONFIGS = [
+  { key:"baseline", label:"Baseline",
+    src:"videolan x264 @ b35605ace + drh-mode patch (what libwupstream builds today)",
+    params:"threads=1, sliced-threads=1 (production preset)",
+    flags:"configure defaults: -O3 -ffast-math -fno-tree-vectorize" },
+  { key:"fork", label:"wup-baseline",
+    src:"wozt/x264 @ wup-baseline branch (identical encoder + wupbench)",
+    params:"threads=1 baseline params",
+    flags:"configure defaults" },
+  { key:"fork-t4", label:"fork + threads=4",
+    src:"wup-baseline + WUPSTREAM_X264 frame threading (validated on Pi4)",
+    params:"threads=4, sliced-threads=0, bframes=0, rc-lookahead=0, sync-lookahead=0",
+    flags:"configure defaults" },
+  { key:"fork-t8", label:"fork + threads=8",
+    src:"wup-baseline + threads=8 (oversubscription test)",
+    params:"threads=8, sliced-threads=0",
+    flags:"configure defaults" },
+  { key:"fork-opt", label:"fork + Cortex-A72 opts",
+    src:"optimization/cortex-a72 branch",
+    params:"tbd",
+    flags:"tbd (-mcpu=cortex-a72 / LTO / asm work)" },
+];
+
+const SCENES = ["still","desktop","scroll","motion","noise","video"];
+const TARGET_FPS = 60;
+
+/* ---------- render config table ---------- */
+const cb = document.getElementById("config-body");
+CONFIGS.forEach(c => {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><b>${c.label}</b></td><td class="sub-m">${c.src}</td>
+                  <td class="sub-m">${c.params}</td><td class="sub-m">${c.flags}</td>`;
+  cb.appendChild(tr);
+});
+
+/* ---------- render results ---------- */
+const fmt = (v,d=1) => v==null ? '<span class="pending">pending</span>'
+              : v.toFixed(d);
+const cls = v => v==null ? "" : v>=TARGET_FPS ? "ok" : v>=45 ? "warn" : "bad";
+
+const rb = document.getElementById("result-body");
+SCENES.forEach(sc => {
+  const tr = document.createElement("tr");
+  let html = `<td class="scene">${sc}</td>`;
+  CONFIGS.forEach(c => {
+    const r = RUNS.find(x => x.cfg===c.key && x.scene===sc);
+    if (!r) { html += `<td><span class="pending">—</span></td>`; return; }
+    html += `<td>
+      <div class="fps ${cls(r.fps)}">${fmt(r.fps)} fps</div>
+      <div class="sub-m">p99 ${fmt(r.p99,2)} ms · cpu ${r.cpu}% · ${fmt(r.mbit,2)} Mb/s</div>
+    </td>`;
+  });
+  tr.innerHTML = html;
+  rb.appendChild(tr);
+});
+
+/* ---------- bar chart: fps per scene per config ---------- */
+const chart = document.getElementById("chart");
+const maxFps = Math.max(...RUNS.map(r=>r.fps), TARGET_FPS) * 1.15;
+SCENES.forEach(sc => {
+  const h = document.createElement("div");
+  h.style.margin = "10px 0";
+  h.innerHTML = `<div class="sub-m" style="margin-bottom:4px">${sc}</div>`;
+  CONFIGS.forEach(c => {
+    const r = RUNS.find(x => x.cfg===c.key && x.scene===sc);
+    const pct = r ? Math.min(100, r.fps/maxFps*100) : 0;
+    const col = r ? cls(r.fps) : "";
+    const lbl = r ? `${r.fps.toFixed(1)} fps` : "pending";
+    h.innerHTML += `<div style="display:flex;align-items:center;gap:10px;margin:3px 0">
+      <div class="sub-m" style="width:170px;text-align:right">${c.label}</div>
+      <div class="bar" style="flex:1"><i class="${col}" style="width:${pct}%"></i></div>
+      <div class="fps ${col}" style="width:80px">${lbl}</div></div>`;
+  });
+  /* 60fps target line marker per scene block is implicit via bar scale */
+  chart.appendChild(h);
+});
+const ti = document.createElement("div");
+ti.className = "note";
+ti.textContent = `Bar scale: 0–${maxFps.toFixed(0)} fps. Green ≥ ${TARGET_FPS} fps target, amber ≥ 45, red below.`;
+chart.appendChild(ti);
+
+document.getElementById("run-info").textContent =
+  "Last update: 2026-11-30 — Pi4 baseline measured on wup-baseline " +
+  "(videolan b35605ace + drh patch, configure defaults, threads=4).";
+</script>
+</body>
+</html>
