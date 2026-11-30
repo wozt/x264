@@ -1,224 +1,303 @@
 <!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>WUP x264 encoder — Pi 4 benchmark tracker</title>
+<html lang="en"><head><meta charset="utf-8">
+<title>WUP x264 encoder — Pi 4 benchmark</title>
 <style>
-  :root {
-    --bg: #0f1115; --panel: #171a21; --border: #2a2f3a;
-    --fg: #e6e9ef; --dim: #9aa3b2; --accent: #4da3ff;
-    --good: #3fb950; --warn: #d29922; --bad: #f85149;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg);
-         font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
-  main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  h2 { font-size: 15px; color: var(--dim); font-weight: 600;
-       margin: 28px 0 10px; text-transform: uppercase; letter-spacing: .06em; }
-  .sub { color: var(--dim); margin-bottom: 20px; }
-  .card { background: var(--panel); border: 1px solid var(--border);
-          border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--border); }
-  th:first-child, td:first-child { text-align: left; }
-  thead th { color: var(--dim); font-weight: 600; font-size: 12px;
-             text-transform: uppercase; letter-spacing: .05em; }
-  tbody tr:last-child td { border-bottom: none; }
-  td.scene { font-weight: 600; }
-  .fps { font-variant-numeric: tabular-nums; font-weight: 700; }
-  .sub-m { color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
-  .ok  { color: var(--good); }
-  .warn{ color: var(--warn); }
-  .bad { color: var(--bad); }
-  .bar { height: 8px; border-radius: 4px; background: var(--border);
-         overflow: hidden; min-width: 90px; }
-  .bar > i { display: block; height: 100%; background: var(--accent); }
-  .bar > i.good { background: var(--good); }
-  .bar > i.warn { background: var(--warn); }
-  .bar > i.bad  { background: var(--bad); }
-  .legend { display: flex; gap: 18px; flex-wrap: wrap; margin: 10px 0 0;
-            color: var(--dim); font-size: 12px; }
-  .legend b { color: var(--fg); }
-  .note { color: var(--dim); font-size: 12px; margin-top: 8px; }
-  code { background: #0b0d10; border: 1px solid var(--border); border-radius: 4px;
-         padding: 1px 5px; font-size: 12px; }
-  .pending { color: var(--warn); font-style: italic; }
-</style>
-</head>
-<body>
-<main>
-  <h1>WUP x264 encoder — Raspberry Pi 4 benchmark</h1>
-  <div class="sub">
-    Pipeline target: <b>capture 1280×720 @ 60 fps → scale → encode
-    854×480 @ 59.94 fps</b> I420, GamePad-compatible DRH bitstream,
-    <code>veryfast+zerolatency</code>, CABAC, High profile, CRF 23 / VBV 6000 kbps.
-    Encoder: <code>wup-x264</code> (videolan @ b35605ace + drh-mode patch).
-    Metric that matters: sustained encode fps per scene (goal ≥ 60) and CPU%.
-    The encoder runs on the same Pi4 as capture + EGL + network — leave headroom.
-  </div>
-
-  <h2>Encoder configurations</h2>
-  <div class="card">
-    <table id="configs">
-      <thead><tr>
-        <th>Configuration</th><th>Source</th><th>x264 params</th><th>Build flags</th>
-      </tr></thead>
-      <tbody id="config-body"></tbody>
-    </table>
-    <div class="legend">
-      <span><b>fps</b> = sustained encode throughput (want ≥ 60)</span>
-      <span><b>p99 ms</b> = submit→output latency, 99th percentile</span>
-      <span><b>cpu%</b> = process CPU during encode</div>
-  </div>
-
-  <h2>Results — Pi 4 (Cortex-A72, 4 cores)</h2>
-  <div class="card">
-    <table id="results">
-      <thead><tr>
-        <th>Scene</th><th>Baseline<br>(videolan+DRH)</th><th>wup-baseline<br>(fork, no opts)</th>
-        <th>fork + threads=4</th><th>fork + threads=8</th>
-      </tr></thead>
-      <tbody id="result-body"></tbody>
-    </table>
-    <div class="note" id="run-info"></div>
-  </div>
-
-  <h2>Throughput vs 60 fps target</h2>
-  <div class="card" id="chart"></div>
-
-  <h2>Methodology</h2>
-  <div class="card sub" style="font-size:13px">
-    <code>tools/wupbench.c</code> feeds synthetic I420 scenes
-    (still / desktop / scroll / motion / noise / video) through the encoder
-    with the exact libwupstream parameter set. Latency = wall time between
-    submitting frame N and receiving its bitstream (<code>out.i_pts</code>).
-    Reproduce: <code>./configure --enable-static --disable-cli
-    --disable-opencl --bit-depth=8 && make libx264.a &&
-    cc -O2 -I. tools/wupbench.c libx264.a -lm -lpthread -o wupbench &&
-    ./wupbench all 300 &lt;threads&gt; 23 6000</code><br><br>
-    <b>Bench fix (2026-11-30):</b> earlier revisions measured wall time before
-    the frame-thread workers drained — fps was overstated on async builds and
-    understated where scene generation leaked into the timed region. The drain
-    now submits NULL until the encoder is idle and wall/CPU are sampled after
-    <code>x264_encoder_close</code>. Rows measured before this fix are
-    superseded. <code>WUPBENCH_DUMP</code>/<code>WUPBENCH_LOAD</code> allow
-    pre-generated I420 dumps (kept on tmpfs) so perf profiles contain only
-    encoder samples.<br><br>
-    <b>System caveat:</b> these are encoder-only numbers. On the live Pi the
-    same CPU also runs KMS/EGL capture (~10–25 ms/frame), the UDP sender and —
-    when the thin client is attached — the client's decode load was observed
-    stealing CPU. Sustained 60 fps end-to-end needs encoder headroom plus the
-    capture path staying under budget.
-  </div>
-</main>
-
-<script>
-/* ---- benchmark data --------------------------------------------------
- * Each run: { cfg: <config key>, scene: <name>, fps, p99, cpu, mbit,
- *             date, note? }
- * Config keys: baseline | fork | fork-t4 | fork-t8 | fork-opt…
- *--------------------------------------------------------------------- */
-const RUNS = [
-  // Pi 4, optimization/cortex-a72, -O3 -mcpu=cortex-a72, 200 frames/scene,
-  // 2026-11-30 — measured with fixed drain (see methodology note)
-  { cfg:"fork-t4", scene:"still",   fps:220.3, p99:20, cpu:269, mbit:0.04 },
-  { cfg:"fork-t4", scene:"desktop", fps:203.9, p99:20, cpu:275, mbit:2.67 },
-  { cfg:"fork-t4", scene:"scroll",  fps:170.4, p99:30, cpu:239, mbit:0.60 },
-  { cfg:"fork-t4", scene:"motion",  fps:165.3, p99:30, cpu:270, mbit:2.10 },
-  { cfg:"fork-t4", scene:"noise",   fps:117.8, p99:40, cpu:347, mbit:10.33 },
-  { cfg:"fork-t4", scene:"video",   fps:169.5, p99:40, cpu:275, mbit:5.20 },
-  { cfg:"fork-t1", scene:"video",   fps: 78.9, p99:20, cpu:100, mbit:2.47 },
-  { cfg:"fork-t8", scene:"video",   fps:171.4, p99:70, cpu:291, mbit:5.12 },
-];
-
-const CONFIGS = [
-  { key:"baseline", label:"Baseline",
-    src:"videolan x264 @ b35605ace + drh-mode patch (what libwupstream builds today)",
-    params:"threads=1, sliced-threads=1 (production preset)",
-    flags:"configure defaults: -O3 -ffast-math -fno-tree-vectorize" },
-  { key:"fork", label:"wup-baseline",
-    src:"wozt/x264 @ wup-baseline branch (identical encoder + wupbench)",
-    params:"threads=1 baseline params",
-    flags:"configure defaults" },
-  { key:"fork-t4", label:"fork + threads=4",
-    src:"wup-baseline + WUPSTREAM_X264 frame threading (validated on Pi4)",
-    params:"threads=4, sliced-threads=0, bframes=0, rc-lookahead=0, sync-lookahead=0",
-    flags:"-O3 -mcpu=cortex-a72 (NEON asm, 16 aarch64 objects, runtime dispatch)" },
-  { key:"fork-t8", label:"fork + threads=8",
-    src:"wup-baseline + threads=8 (oversubscription test)",
-    params:"threads=8, sliced-threads=0",
-    flags:"configure defaults" },
-  { key:"fork-opt", label:"fork + Cortex-A72 opts",
-    src:"optimization/cortex-a72 branch",
-    params:"tbd",
-    flags:"tbd (-mcpu=cortex-a72 / LTO / asm work)" },
-];
-
-const SCENES = ["still","desktop","scroll","motion","noise","video"];
-const TARGET_FPS = 60;
-
-/* ---------- render config table ---------- */
-const cb = document.getElementById("config-body");
-CONFIGS.forEach(c => {
-  const tr = document.createElement("tr");
-  tr.innerHTML = `<td><b>${c.label}</b></td><td class="sub-m">${c.src}</td>
-                  <td class="sub-m">${c.params}</td><td class="sub-m">${c.flags}</td>`;
-  cb.appendChild(tr);
-});
-
-/* ---------- render results ---------- */
-const fmt = (v,d=1) => v==null ? '<span class="pending">pending</span>'
-              : v.toFixed(d);
-const cls = v => v==null ? "" : v>=TARGET_FPS ? "ok" : v>=45 ? "warn" : "bad";
-
-const rb = document.getElementById("result-body");
-SCENES.forEach(sc => {
-  const tr = document.createElement("tr");
-  let html = `<td class="scene">${sc}</td>`;
-  CONFIGS.forEach(c => {
-    const r = RUNS.find(x => x.cfg===c.key && x.scene===sc);
-    if (!r) { html += `<td><span class="pending">—</span></td>`; return; }
-    html += `<td>
-      <div class="fps ${cls(r.fps)}">${fmt(r.fps)} fps</div>
-      <div class="sub-m">p99 ${fmt(r.p99,2)} ms · cpu ${r.cpu}% · ${fmt(r.mbit,2)} Mb/s</div>
-    </td>`;
-  });
-  tr.innerHTML = html;
-  rb.appendChild(tr);
-});
-
-/* ---------- bar chart: fps per scene per config ---------- */
-const chart = document.getElementById("chart");
-const maxFps = Math.max(...RUNS.map(r=>r.fps), TARGET_FPS) * 1.15;
-SCENES.forEach(sc => {
-  const h = document.createElement("div");
-  h.style.margin = "10px 0";
-  h.innerHTML = `<div class="sub-m" style="margin-bottom:4px">${sc}</div>`;
-  CONFIGS.forEach(c => {
-    const r = RUNS.find(x => x.cfg===c.key && x.scene===sc);
-    const pct = r ? Math.min(100, r.fps/maxFps*100) : 0;
-    const col = r ? cls(r.fps) : "";
-    const lbl = r ? `${r.fps.toFixed(1)} fps` : "pending";
-    h.innerHTML += `<div style="display:flex;align-items:center;gap:10px;margin:3px 0">
-      <div class="sub-m" style="width:170px;text-align:right">${c.label}</div>
-      <div class="bar" style="flex:1"><i class="${col}" style="width:${pct}%"></i></div>
-      <div class="fps ${col}" style="width:80px">${lbl}</div></div>`;
-  });
-  /* 60fps target line marker per scene block is implicit via bar scale */
-  chart.appendChild(h);
-});
-const ti = document.createElement("div");
-ti.className = "note";
-ti.textContent = `Bar scale: 0–${maxFps.toFixed(0)} fps. Green ≥ ${TARGET_FPS} fps target, amber ≥ 45, red below.`;
-chart.appendChild(ti);
-
-document.getElementById("run-info").textContent =
-  "Last update: 2026-11-30 — Pi4, optimization/cortex-a72, " +
-  "-O3 -mcpu=cortex-a72, threads=4, 200 frames/scene, corrected drain. " +
-  "Encoder alone exceeds 60 fps on every scene; noise is the heaviest " +
-  "(117.8 fps, 347% CPU). Remaining work: end-to-end 720p60→480p60 validation " +
-  "with capture+network+client decode sharing the SoC.";
-</script>
-</body>
-</html>
+  :root{--bg:#0f1115;--panel:#171a21;--border:#2a2f3a;--fg:#e6e9ef;
+        --dim:#9aa3b2;--accent:#4da3ff;--good:#3fb950;--warn:#d29922;--bad:#f85149;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:1240px;margin:0 auto;padding:24px 20px 60px}
+  h1{font-size:20px;margin:0 0 4px}
+  h2{font-size:15px;color:var(--dim);font-weight:600;margin:28px 0 10px;
+     text-transform:uppercase;letter-spacing:.06em}
+  .sub{color:var(--dim);margin-bottom:20px}
+  .card{background:var(--panel);border:1px solid var(--border);
+        border-radius:10px;padding:16px 18px;margin-bottom:16px;overflow-x:auto}
+  table{border-collapse:collapse}
+  th,td{padding:8px 10px;text-align:right;border-bottom:1px solid var(--border)}
+  th:first-child,td:first-child{text-align:left}
+  thead th{color:var(--dim);font-weight:600;font-size:12px;
+           text-transform:uppercase;letter-spacing:.05em}
+  tbody tr:last-child td{border-bottom:none}
+  td.scene{font-weight:600}
+  .fps{font-variant-numeric:tabular-nums;font-weight:700}
+  .sub-m{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+  .ok{color:var(--good)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+  .pending{color:var(--dim);font-style:italic}
+  code{background:#0b0d10;border:1px solid var(--border);border-radius:4px;
+       padding:1px 5px;font-size:12px}
+  .note{color:var(--dim);font-size:12px;margin-top:8px}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 0;
+          color:var(--dim);font-size:12px}
+  .legend b{color:var(--fg)}
+</style></head><body><main>
+<h1>WUP x264 encoder — Raspberry Pi 4 benchmark</h1>
+<div class="sub">Pipeline target: <b>capture 1280×720 @ 60 fps → scale → encode 854×480 @ 59.94 fps</b> I420, GamePad DRH bitstream, <code>veryfast+zerolatency</code>, CABAC, High profile. Encoder: <code>wup-x264</code> (videolan @ b35605ace + drh patch). Cell = sustained encode fps (green ≥ 60 target) with CPU%, bitrate and p99 latency below.</div>
+<h2>Results — fps per scene (rows CRF, cols bitrate)</h2>
+<div class="card"><table><thead><tr><th>still</th>
+<th>1000 kbps</th>
+<th>2000 kbps</th>
+<th>4000 kbps</th>
+<th>6000 kbps</th>
+<th>8000 kbps</th>
+</tr></thead><tbody>
+<tr><td class="scene">CRF 1</td>
+<td><div class="fps ok">220.8</div><div class="sub-m">cpu 278% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">222.1</div><div class="sub-m">cpu 280% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">222.8</div><div class="sub-m">cpu 281% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">220.5</div><div class="sub-m">cpu 277% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">221.4</div><div class="sub-m">cpu 279% · 0.04 Mb/s · p99 20 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 5</td>
+<td><div class="fps ok">220.5</div><div class="sub-m">cpu 277% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">218.7</div><div class="sub-m">cpu 276% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">219.1</div><div class="sub-m">cpu 274% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">220.6</div><div class="sub-m">cpu 276% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">217.5</div><div class="sub-m">cpu 272% · 0.04 Mb/s · p99 30 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 12</td>
+<td><div class="fps ok">220.2</div><div class="sub-m">cpu 278% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">220.0</div><div class="sub-m">cpu 277% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">218.6</div><div class="sub-m">cpu 274% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">222.3</div><div class="sub-m">cpu 280% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">219.5</div><div class="sub-m">cpu 278% · 0.04 Mb/s · p99 20 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 18</td>
+<td><div class="fps ok">222.2</div><div class="sub-m">cpu 281% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">221.2</div><div class="sub-m">cpu 276% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">221.4</div><div class="sub-m">cpu 277% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">220.8</div><div class="sub-m">cpu 276% · 0.04 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">222.3</div><div class="sub-m">cpu 280% · 0.04 Mb/s · p99 20 ms</div></td>
+</tr>
+</tbody></table></div>
+<div class="card"><table><thead><tr><th>desktop</th>
+<th>1000 kbps</th>
+<th>2000 kbps</th>
+<th>4000 kbps</th>
+<th>6000 kbps</th>
+<th>8000 kbps</th>
+</tr></thead><tbody>
+<tr><td class="scene">CRF 1</td>
+<td><div class="fps ok">190.6</div><div class="sub-m">cpu 319% · 1.55 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">196.7</div><div class="sub-m">cpu 313% · 3.00 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">199.8</div><div class="sub-m">cpu 301% · 5.45 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">204.8</div><div class="sub-m">cpu 303% · 6.01 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">204.7</div><div class="sub-m">cpu 301% · 6.02 Mb/s · p99 20 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 5</td>
+<td><div class="fps ok">194.1</div><div class="sub-m">cpu 328% · 1.58 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">197.8</div><div class="sub-m">cpu 315% · 2.97 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">198.9</div><div class="sub-m">cpu 297% · 5.05 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">206.0</div><div class="sub-m">cpu 306% · 5.36 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">203.9</div><div class="sub-m">cpu 298% · 5.21 Mb/s · p99 20 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 12</td>
+<td><div class="fps ok">193.5</div><div class="sub-m">cpu 322% · 1.44 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">200.0</div><div class="sub-m">cpu 307% · 2.98 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">206.9</div><div class="sub-m">cpu 297% · 4.08 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">210.8</div><div class="sub-m">cpu 295% · 4.03 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">209.4</div><div class="sub-m">cpu 294% · 4.21 Mb/s · p99 20 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 18</td>
+<td><div class="fps ok">193.7</div><div class="sub-m">cpu 323% · 1.38 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">206.6</div><div class="sub-m">cpu 303% · 2.79 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">208.2</div><div class="sub-m">cpu 289% · 3.33 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">207.5</div><div class="sub-m">cpu 288% · 3.33 Mb/s · p99 20 ms</div></td>
+<td><div class="fps ok">207.5</div><div class="sub-m">cpu 289% · 3.35 Mb/s · p99 20 ms</div></td>
+</tr>
+</tbody></table></div>
+<div class="card"><table><thead><tr><th>scroll</th>
+<th>1000 kbps</th>
+<th>2000 kbps</th>
+<th>4000 kbps</th>
+<th>6000 kbps</th>
+<th>8000 kbps</th>
+</tr></thead><tbody>
+<tr><td class="scene">CRF 1</td>
+<td><div class="fps ok">169.2</div><div class="sub-m">cpu 281% · 1.33 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">168.8</div><div class="sub-m">cpu 282% · 2.15 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">167.2</div><div class="sub-m">cpu 252% · 1.20 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">169.5</div><div class="sub-m">cpu 249% · 0.86 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">167.3</div><div class="sub-m">cpu 244% · 0.74 Mb/s · p99 30 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 5</td>
+<td><div class="fps ok">169.1</div><div class="sub-m">cpu 286% · 1.32 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">166.2</div><div class="sub-m">cpu 280% · 2.11 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">167.7</div><div class="sub-m">cpu 254% · 1.20 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">167.3</div><div class="sub-m">cpu 246% · 0.86 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">168.1</div><div class="sub-m">cpu 243% · 0.74 Mb/s · p99 30 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 12</td>
+<td><div class="fps ok">169.2</div><div class="sub-m">cpu 280% · 1.22 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">166.8</div><div class="sub-m">cpu 262% · 1.44 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">167.8</div><div class="sub-m">cpu 245% · 0.99 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">168.1</div><div class="sub-m">cpu 243% · 0.99 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">169.5</div><div class="sub-m">cpu 247% · 1.04 Mb/s · p99 30 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 18</td>
+<td><div class="fps ok">169.9</div><div class="sub-m">cpu 270% · 0.94 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">168.4</div><div class="sub-m">cpu 248% · 0.93 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">168.2</div><div class="sub-m">cpu 243% · 0.70 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">167.8</div><div class="sub-m">cpu 237% · 0.64 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">169.2</div><div class="sub-m">cpu 240% · 0.63 Mb/s · p99 30 ms</div></td>
+</tr>
+</tbody></table></div>
+<div class="card"><table><thead><tr><th>motion</th>
+<th>1000 kbps</th>
+<th>2000 kbps</th>
+<th>4000 kbps</th>
+<th>6000 kbps</th>
+<th>8000 kbps</th>
+</tr></thead><tbody>
+<tr><td class="scene">CRF 1</td>
+<td><div class="fps ok">162.6</div><div class="sub-m">cpu 283% · 2.21 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">162.0</div><div class="sub-m">cpu 304% · 4.42 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">162.4</div><div class="sub-m">cpu 295% · 7.20 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">164.3</div><div class="sub-m">cpu 288% · 7.56 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">163.3</div><div class="sub-m">cpu 289% · 7.48 Mb/s · p99 30 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 5</td>
+<td><div class="fps ok">163.5</div><div class="sub-m">cpu 285% · 2.24 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">161.9</div><div class="sub-m">cpu 302% · 4.43 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">162.3</div><div class="sub-m">cpu 300% · 6.90 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">163.1</div><div class="sub-m">cpu 291% · 7.18 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">164.2</div><div class="sub-m">cpu 290% · 7.24 Mb/s · p99 30 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 12</td>
+<td><div class="fps ok">165.2</div><div class="sub-m">cpu 285% · 2.26 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">161.9</div><div class="sub-m">cpu 301% · 4.10 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">162.3</div><div class="sub-m">cpu 278% · 4.99 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">164.3</div><div class="sub-m">cpu 279% · 5.21 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">165.1</div><div class="sub-m">cpu 279% · 5.19 Mb/s · p99 30 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 18</td>
+<td><div class="fps ok">163.7</div><div class="sub-m">cpu 284% · 2.12 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">162.4</div><div class="sub-m">cpu 273% · 2.86 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">165.2</div><div class="sub-m">cpu 277% · 3.09 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">162.8</div><div class="sub-m">cpu 274% · 3.07 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">165.0</div><div class="sub-m">cpu 276% · 3.11 Mb/s · p99 30 ms</div></td>
+</tr>
+</tbody></table></div>
+<div class="card"><table><thead><tr><th>noise</th>
+<th>1000 kbps</th>
+<th>2000 kbps</th>
+<th>4000 kbps</th>
+<th>6000 kbps</th>
+<th>8000 kbps</th>
+</tr></thead><tbody>
+<tr><td class="scene">CRF 1</td>
+<td><div class="fps ok">155.1</div><div class="sub-m">cpu 279% · 2.00 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">145.2</div><div class="sub-m">cpu 311% · 3.94 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">125.5</div><div class="sub-m">cpu 329% · 7.29 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">113.3</div><div class="sub-m">cpu 333% · 9.97 Mb/s · p99 50 ms</div></td>
+<td><div class="fps ok">105.8</div><div class="sub-m">cpu 344% · 12.33 Mb/s · p99 50 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 5</td>
+<td><div class="fps ok">153.7</div><div class="sub-m">cpu 277% · 1.99 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">146.7</div><div class="sub-m">cpu 320% · 4.08 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">127.6</div><div class="sub-m">cpu 337% · 7.46 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">115.8</div><div class="sub-m">cpu 342% · 10.15 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">105.3</div><div class="sub-m">cpu 340% · 12.27 Mb/s · p99 50 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 12</td>
+<td><div class="fps ok">154.2</div><div class="sub-m">cpu 277% · 2.01 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">147.9</div><div class="sub-m">cpu 323% · 4.09 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">127.0</div><div class="sub-m">cpu 333% · 7.39 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">116.6</div><div class="sub-m">cpu 346% · 10.25 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">108.0</div><div class="sub-m">cpu 351% · 12.56 Mb/s · p99 50 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 18</td>
+<td><div class="fps ok">153.2</div><div class="sub-m">cpu 276% · 1.98 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">145.2</div><div class="sub-m">cpu 316% · 4.01 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">129.8</div><div class="sub-m">cpu 342% · 7.56 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">115.4</div><div class="sub-m">cpu 341% · 10.15 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">106.8</div><div class="sub-m">cpu 348% · 12.43 Mb/s · p99 50 ms</div></td>
+</tr>
+</tbody></table></div>
+<div class="card"><table><thead><tr><th>video</th>
+<th>1000 kbps</th>
+<th>2000 kbps</th>
+<th>4000 kbps</th>
+<th>6000 kbps</th>
+<th>8000 kbps</th>
+</tr></thead><tbody>
+<tr><td class="scene">CRF 1</td>
+<td><div class="fps ok">160.4</div><div class="sub-m">cpu 280% · 2.08 Mb/s · p99 60 ms</div></td>
+<td><div class="fps ok">161.7</div><div class="sub-m">cpu 308% · 4.63 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">159.1</div><div class="sub-m">cpu 318% · 8.48 Mb/s · p99 50 ms</div></td>
+<td><div class="fps ok">160.8</div><div class="sub-m">cpu 309% · 10.16 Mb/s · p99 50 ms</div></td>
+<td><div class="fps ok">162.2</div><div class="sub-m">cpu 301% · 10.64 Mb/s · p99 40 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 5</td>
+<td><div class="fps ok">167.3</div><div class="sub-m">cpu 293% · 2.14 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">161.6</div><div class="sub-m">cpu 303% · 4.65 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">161.7</div><div class="sub-m">cpu 323% · 8.62 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">161.2</div><div class="sub-m">cpu 311% · 10.14 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">161.0</div><div class="sub-m">cpu 302% · 10.55 Mb/s · p99 40 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 12</td>
+<td><div class="fps ok">169.3</div><div class="sub-m">cpu 296% · 2.23 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">164.9</div><div class="sub-m">cpu 314% · 4.73 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">161.8</div><div class="sub-m">cpu 316% · 7.52 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">163.3</div><div class="sub-m">cpu 309% · 8.58 Mb/s · p99 40 ms</div></td>
+<td><div class="fps ok">163.0</div><div class="sub-m">cpu 301% · 8.90 Mb/s · p99 40 ms</div></td>
+</tr>
+<tr><td class="scene">CRF 18</td>
+<td><div class="fps ok">169.1</div><div class="sub-m">cpu 293% · 2.15 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">168.4</div><div class="sub-m">cpu 311% · 4.83 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">167.3</div><div class="sub-m">cpu 307% · 6.06 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">166.6</div><div class="sub-m">cpu 299% · 6.53 Mb/s · p99 30 ms</div></td>
+<td><div class="fps ok">166.2</div><div class="sub-m">cpu 296% · 6.60 Mb/s · p99 40 ms</div></td>
+</tr>
+</tbody></table></div>
+<h2>Worst scene per configuration (the limiting cell)</h2>
+<div class="card"><table><thead><tr><th>CRF \ kbps</th>
+<th>1000</th>
+<th>2000</th>
+<th>4000</th>
+<th>6000</th>
+<th>8000</th>
+</tr></thead><tbody>
+<tr><td class="scene">1</td>
+<td><div class="fps ok">155.1</div></td>
+<td><div class="fps ok">145.2</div></td>
+<td><div class="fps ok">125.5</div></td>
+<td><div class="fps ok">113.3</div></td>
+<td><div class="fps ok">105.8</div></td>
+</tr>
+<tr><td class="scene">5</td>
+<td><div class="fps ok">153.7</div></td>
+<td><div class="fps ok">146.7</div></td>
+<td><div class="fps ok">127.6</div></td>
+<td><div class="fps ok">115.8</div></td>
+<td><div class="fps ok">105.3</div></td>
+</tr>
+<tr><td class="scene">12</td>
+<td><div class="fps ok">154.2</div></td>
+<td><div class="fps ok">147.9</div></td>
+<td><div class="fps ok">127.0</div></td>
+<td><div class="fps ok">116.6</div></td>
+<td><div class="fps ok">108.0</div></td>
+</tr>
+<tr><td class="scene">18</td>
+<td><div class="fps ok">153.2</div></td>
+<td><div class="fps ok">145.2</div></td>
+<td><div class="fps ok">129.8</div></td>
+<td><div class="fps ok">115.4</div></td>
+<td><div class="fps ok">106.8</div></td>
+</tr>
+</tbody></table>
+<div class="note">Each cell is the minimum fps across scenes — the configuration that limits the pipeline. Aim for ≥ 60 everywhere.</div></div>
+<h2>Methodology</h2><div class="card sub" style="font-size:13px">
+Generated by <code>tools/wupbench/gen_report.py</code> from <code>run_matrix.sh</code> CSV output — do not edit cells by hand, re-run the bench instead.
+ Run: threads=4 · 200 frames/scene · Pi4, -O3 -mcpu=cortex-a72, videolan b35605ace + drh patch.
+<br>Scenes are pre-generated I420 dumps (<code>WUPBENCH_DUMP</code>/<code>WUPBENCH_LOAD</code>) so timing contains encoder work only. Wall time is sampled after <code>x264_encoder_close</code> drains the frame-thread workers.
+<br><br>Encoder-only numbers: on the live Pi the same SoC also runs KMS/EGL capture (~10–25 ms/frame), the UDP sender and the attached thin client's decode. Sustained 60 fps end-to-end requires encoder headroom plus capture staying under budget.
+</div>
+<div class="legend">
+      <span><b>fps</b> sustained encode throughput</span>
+      <span><b>cpu%</b> process CPU during encode</span>
+      <span><b>Mb/s</b> output bitrate</span>
+      <span><b>p99 ms</b> submit→output latency, 99th percentile</span>
+    </div></main></body></html>
