@@ -226,6 +226,15 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
     p.rc.i_vbv_buffer_size = kbps / p.i_fps_num;
     p.i_log_level = X264_LOG_ERROR;
     x264_param_apply_profile(&p, "high");
+    if (getenv("WUPBENCH_DEBUG"))
+        fprintf(stderr, "params: bframe=%d scenecut=%d mbtree=%d weightp=%d "
+                "lookahead=%d sync_la=%d aq=%d partitions=0x%x me=%d subme=%d "
+                "lowres? i_bframe_adaptive=%d\n",
+                p.i_bframe, p.i_scenecut_threshold, p.rc.b_mb_tree,
+                p.analyse.i_weighted_pred, p.rc.i_lookahead,
+                p.i_sync_lookahead, p.rc.i_aq_mode, p.analyse.inter,
+                p.analyse.i_me_method, p.analyse.i_subpel_refine,
+                p.i_bframe_adaptive);
 
     x264_t *enc = x264_encoder_open(&p);
     if (!enc) { fprintf(stderr, "encoder open failed\n"); return 1; }
@@ -239,23 +248,28 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
     }
     x264_picture_t out;
     x264_picture_init(&out);
-    uint8_t *raw = malloc((size_t)frames * FSZ);
-    if (!raw) { fprintf(stderr, "frame buffer alloc failed\n"); return 1; }
+    uint8_t *raw = NULL;
+    size_t raw_frames = 0;
+    int raw_is_mmap = 0;
     const char *dump = getenv("WUPBENCH_DUMP");
     const char *load = getenv("WUPBENCH_LOAD");
     if (load) {
+        /* mmap the dump and loop it — zero-copy, and perf sees only
+         * encoder work once pages are resident. */
         int fd = open(load, O_RDONLY);
         struct stat st;
-        if (fd < 0 || fstat(fd, &st) < 0 ||
-            (size_t)st.st_size < (size_t)frames * FSZ) {
+        if (fd < 0 || fstat(fd, &st) < 0 || st.st_size < FSZ) {
             fprintf(stderr, "cannot load %s\n", load); return 1;
         }
-        void *mp = mmap(NULL, (size_t)frames * FSZ, PROT_READ, MAP_PRIVATE, fd, 0);
+        raw_frames = (size_t)st.st_size / FSZ;
+        void *mp = mmap(NULL, raw_frames * FSZ, PROT_READ, MAP_PRIVATE, fd, 0);
         if (mp == MAP_FAILED) { fprintf(stderr, "mmap %s failed\n", load); return 1; }
-        memcpy(raw, mp, (size_t)frames * FSZ);
-        munmap(mp, (size_t)frames * FSZ);
+        raw = mp; raw_is_mmap = 1;
         close(fd);
     } else {
+        raw = malloc((size_t)frames * FSZ);
+        if (!raw) { fprintf(stderr, "frame buffer alloc failed\n"); return 1; }
+        raw_frames = frames;
         for (int f = 0; f < frames; f++) sc->fn(raw + (size_t)f * FSZ, f);
         if (dump) {
             FILE *fp = fopen(dump, "wb");
@@ -269,6 +283,8 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
     double *submitted = calloc(frames + RING + 16, sizeof(double));
     double *lat = malloc(sizeof(double) * (frames + RING + 16));
     size_t nlat = 0, outbytes = 0;
+    uint64_t nal_hash = 1469598103934665603ULL;
+    int debug = getenv("WUPBENCH_DEBUG") != NULL;
 
     double t_wall0 = now_s(), t_cpu0 = cpu_s();
     for (int f = 0; f < frames; f++) {
@@ -283,7 +299,7 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
                 nanosleep(&ts, NULL);
             }
         }
-        memcpy(frame, raw + (size_t)f * FSZ, FSZ);
+        memcpy(frame, raw + ((size_t)(f % (int)raw_frames)) * FSZ, FSZ);
         x264_picture_t *pic = &pics[f % RING];
         memcpy(pic->img.plane[0], frame, FW);
         memcpy(pic->img.plane[1], frame + FW, CW);
@@ -294,7 +310,12 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
         x264_encoder_encode(enc, &nal, &nnal, pic, &out);
         if (out.i_pts >= 0 && (size_t)out.i_pts < frames + RING + 16)
             lat[nlat++] = now_s() - submitted[out.i_pts];
-        for (int i = 0; i < nnal; i++) outbytes += nal[i].i_payload;
+        for (int i = 0; i < nnal; i++) {
+            outbytes += nal[i].i_payload;
+            if (debug) for (int j = 0; j < nal[i].i_payload; j++) {
+                nal_hash ^= nal[i].p_payload[j]; nal_hash *= 1099511628211ULL;
+            }
+        }
     }
     /* drain the pipeline: keep submitting NULL until the encoder has
      * emitted every queued frame (several consecutive empty returns) */
@@ -309,7 +330,13 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
             lat[nlat++] = now_s() - submitted[op->i_pts];
             got = 1;
         }
-        for (int j = 0; j < nnal; j++) { outbytes += nal[j].i_payload; got = 1; }
+        for (int j = 0; j < nnal; j++) {
+            outbytes += nal[j].i_payload;
+            if (debug) for (int q = 0; q < nal[j].i_payload; q++) {
+                nal_hash ^= nal[j].p_payload[q]; nal_hash *= 1099511628211ULL;
+            }
+            got = 1;
+        }
         idle = got ? 0 : idle + 1;
         if (nlat >= (size_t)frames && idle >= threads + 2) break;
         if (nlat >= (size_t)frames + RING + 8) break;
@@ -327,11 +354,13 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
            sum / np, lat[(size_t)(np * 0.50)], lat[(size_t)(np * 0.95)],
            lat[(size_t)(np * 0.99)], lat[nlat - 1],
            outbytes * 8.0 / wall / 1e6, 100.0 * cpu / wall);
+    if (debug) fprintf(stderr, "  nal_hash=%016llx\n",
+                       (unsigned long long)nal_hash);
 
     for (int i = 0; i < RING; i++) x264_picture_clean(&pics[i]);
     free(pics);
     free(submitted);
-    free(raw);
+    if (!raw_is_mmap) free(raw);
     free(frame); free(lat);
     return 0;
 }

@@ -17,3 +17,27 @@ knobs — they trade burst margin and bitrate, not throughput.
 Future optimization benchmarks should use this profile only:
 `./run_matrix.sh <bin> 200 3` with
 `WUPBENCH_CRFS="12 18" WUPBENCH_KBPS="2000 4000"`.
+
+## Encoder parameters (2026-12, decisive.csv)
+
+Head-to-head at the recommended profile (t3, pace60, crf{12,18},
+kbps{2000,4000}, heavy scenes noise/video/motion — 24 cells):
+
+| params | cpu_avg range | min fps |
+|---|---|---|
+| `subme=1` | 80.7–92.7% | 60.3 |
+| **`subme=1:aq-mode=0`** | **81.3–84.7%** | **60.2** |
+
+- `subme=1` removes sub-pel motion refinement → kills the #1 hotspot
+  (`hpel_filter_neon` ~6.7% + `refine_subpel` ~2.5%). ~+12-17% fps
+  unthrottled; at the 60 fps lock it lowers burst CPU.
+- `aq-mode=0` disables adaptive quantization → another ~3-8% CPU on
+  heavy scenes. Trade-off: uniform QP (no AQ bit redistribution) —
+  acceptable for screen content, verify visually on real streams.
+- Rejected: forcing `b_have_lowres=0` changes the bitstream
+  (`i_inv_qscale_factor` feeds deblock/AQ) — do NOT ship.
+- `deblock=-4,-4` gives a small extra gain but weakens the deblocking
+  filter; kept at default pending visual validation.
+
+To apply in libwupstream: set `i_subme=1` and `i_aq_mode=0` in the
+x264 param table (DRH patch / wupstream.c), gated to the Pi4 profile.
