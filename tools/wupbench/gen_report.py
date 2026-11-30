@@ -6,10 +6,14 @@ Usage:
                   [--label TEXT] [--target-fps N]
 
 Input CSV (from run_matrix.sh):
-    scene,crf,kbps,frames,fps,p99_ms,cpu_pct,mbit_s
+    build,scene,crf,kbps,pace,frames,fps,p99_ms,cpu_pct,mbit_s
 
-When several files/rows share (scene,crf,kbps) the last row wins, so
-results can be regenerated incrementally.
+Datasets are grouped by (build, pace). The build whose name contains
+"base" is the reference; every other build is compared against it
+(speedup xN and % improvement per cell).
+
+When several rows share the same key the last one wins, so results can
+be regenerated incrementally.
 """
 
 import csv
@@ -19,6 +23,15 @@ from collections import OrderedDict
 
 SCENES = ["still", "desktop", "scroll", "motion", "noise", "video"]
 TARGET_FPS = 60.0
+
+PACE_LABELS = {0: "unthrottled (max fps)", 30: "locked 30 fps",
+               60: "locked 60 fps"}
+PACE_ORDER = [60, 30, 0]
+
+# gradient stops: (fps/target ratio, (r,g,b))
+STOPS = [(0.5, (248, 81, 73)),    # red
+         (0.8, (210, 153, 34)),   # orange
+         (1.2, (63, 185, 80))]    # green
 
 
 def parse_args(argv):
@@ -50,7 +63,8 @@ def load(path):
         for r in csv.DictReader(f):
             if not r.get("scene"):
                 continue
-            key = (r["scene"], int(r["crf"]), int(r["kbps"]))
+            key = (r.get("build") or "build", r["scene"], int(r["crf"]),
+                   int(r["kbps"]), int(r["pace"]))
             rows[key] = {
                 "fps": float(r["fps"]),
                 "p99": float(r["p99_ms"]),
@@ -61,23 +75,52 @@ def load(path):
     return rows
 
 
-def cls(v, target):
-    if v >= target:
-        return "ok"
-    if v >= target * 0.75:
-        return "warn"
-    return "bad"
+def grad(fps, target):
+    """green->orange->red color for a fps value vs target."""
+    r = fps / target
+    if r <= STOPS[0][0]:
+        return STOPS[0][1]
+    if r >= STOPS[-1][0]:
+        return STOPS[-1][1]
+    for (r0, c0), (r1, c1) in zip(STOPS, STOPS[1:]):
+        if r0 <= r <= r1:
+            t = (r - r0) / (r1 - r0)
+            return tuple(round(c0[i] + (c1[i] - c0[i]) * t) for i in range(3))
+    return STOPS[-1][1]
 
 
-def cell(r, target):
+def css(rgb):
+    return "#%02x%02x%02x" % rgb
+
+
+def is_base(build):
+    return "base" in build.lower()
+
+
+def fmt_delta(opt, base):
+    """×N (+P%) of opt vs base, or '—'."""
+    if not opt or not base or base["fps"] <= 0:
+        return None
+    mult = opt["fps"] / base["fps"]
+    pct = (mult - 1.0) * 100.0
+    sign = "+" if pct >= 0 else ""
+    return f"×{mult:.2f} ({sign}{pct:.0f}%)"
+
+
+def cell_html(r, base_r, target):
     if r is None:
         return '<td class="pending">—</td>'
-    c = cls(r["fps"], target)
-    return (
-        f'<td><div class="fps {c}">{r["fps"]:.1f}</div>'
-        f'<div class="sub-m">cpu {r["cpu"]:.0f}% · {r["mbit"]:.2f} Mb/s'
-        f' · p99 {r["p99"]:.0f} ms</div></td>'
-    )
+    color = css(grad(r["fps"], target))
+    d = fmt_delta(r, base_r)
+    sub = f'cpu {r["cpu"]:.0f}% · {r["mbit"]:.2f} Mb/s · p99 {r["p99"]:.0f} ms'
+    if base_r:
+        sub += f'<br>base {base_r["fps"]:.1f} fps'
+    if d:
+        cls = "ok" if r["fps"] >= base_r["fps"] else "bad"
+        sub += f' · <span class="{cls}">{html.escape(d)}</span>'
+    return (f'<td><div class="fps" style="color:{color}">'
+            f'{r["fps"]:.1f}</div>'
+            f'<div class="sub-m">{sub}</div></td>')
 
 
 def main():
@@ -86,26 +129,20 @@ def main():
         sys.stderr.write(__doc__)
         sys.exit(2)
 
-    data = OrderedDict()
-    for p in paths:
-        data.update(load(p))
+    data = load_all(paths)
 
-    scenes = [s for s in SCENES if any(k[0] == s for k in data)] or sorted(
-        {k[0] for k in data})
-    crfs = sorted({k[1] for k in data})
-    kbps = sorted({k[2] for k in data})
+    builds = sorted({k[0] for k in data})
+    base_build = next((b for b in builds if is_base(b)), None)
+    opt_builds = [b for b in builds if b != base_build]
+    paces = sorted({k[4] for k in data},
+                   key=lambda p: (p != 0, -p))  # locked first, unthrottled last
+    scenes = [s for s in SCENES if any(k[1] == s for k in data)] or sorted(
+        {k[1] for k in data})
+    crfs = sorted({k[2] for k in data})
+    kbps = sorted({k[3] for k in data})
 
-    def get(sc, c, k):
-        return data.get((sc, c, k))
-
-    # worst-scene fps per (crf,kbps) — the config-limiting cell
-    worst = {}
-    for c in crfs:
-        for k in kbps:
-            vals = [get(s, c, k) for s in scenes]
-            vals = [v for v in vals if v]
-            if vals:
-                worst[(c, k)] = min(v["fps"] for v in vals)
+    def get(build, sc, c, k, p):
+        return data.get((build, sc, c, k, p))
 
     parts = []
     A = parts.append
@@ -122,6 +159,7 @@ def main():
   h1{font-size:20px;margin:0 0 4px}
   h2{font-size:15px;color:var(--dim);font-weight:600;margin:28px 0 10px;
      text-transform:uppercase;letter-spacing:.06em}
+  h3{font-size:13px;color:var(--dim);margin:18px 0 8px;font-weight:600}
   .sub{color:var(--dim);margin-bottom:20px}
   .card{background:var(--panel);border:1px solid var(--border);
         border-radius:10px;padding:16px 18px;margin-bottom:16px;overflow-x:auto}
@@ -142,52 +180,82 @@ def main():
   .legend{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 0;
           color:var(--dim);font-size:12px}
   .legend b{color:var(--fg)}
+  .swatch{display:inline-block;width:10px;height:10px;border-radius:2px;
+          vertical-align:-1px;margin-right:4px}
 </style></head><body><main>""")
 
     A("<h1>WUP x264 encoder — Raspberry Pi 4 benchmark</h1>")
     A(('<div class="sub">Pipeline target: <b>capture 1280×720 @ 60 fps → '
        'scale → encode 854×480 @ 59.94 fps</b> I420, GamePad DRH bitstream, '
-       '<code>veryfast+zerolatency</code>, CABAC, High profile. '
-       'Encoder: <code>wup-x264</code> (videolan @ b35605ace + drh patch). '
-       'Cell = sustained encode fps (green ≥ %d target) with CPU%%, '
-       'bitrate and p99 latency below.</div>') % int(target))
+       '<code>veryfast+zerolatency</code>, CABAC, High profile.<br>'
+       'Cell = sustained encode fps, colored green→orange→red vs the %dfps '
+       'target; sub-line = CPU%%, bitrate, p99 latency, baseline fps and '
+       'speedup (×N, %% vs baseline).</div>') % int(target))
 
-    # ---- per-scene matrices -------------------------------------------
-    A("<h2>Results — fps per scene (rows CRF, cols bitrate)</h2>")
-    for s in scenes:
-        A(f'<div class="card"><table><thead><tr><th>{s}</th>')
-        for k in kbps:
-            A(f"<th>{k} kbps</th>")
-        A("</tr></thead><tbody>")
-        for c in crfs:
-            A(f'<tr><td class="scene">CRF {c}</td>')
+    # legend with gradient
+    A('<div class="legend"><span>fps scale:</span>')
+    for i in range(11):
+        t = 0.4 + i * 0.09
+        A(f'<span><span class="swatch" style="background:{css(grad(t * target, target))}"></span>'
+          f'{t * target:.0f}</span>')
+    A('<span>target = %dfps</span></div>' % int(target))
+
+    for pace in paces:
+        plabel = PACE_LABELS.get(pace, f"locked {pace} fps")
+        A(f"<h2>Submission lock: {html.escape(plabel)}</h2>")
+        for ob in opt_builds or builds:
+            if base_build and ob == base_build:
+                continue
+            A(f'<h3>Build: <code>{html.escape(ob)}</code>'
+              + (f' vs <code>{html.escape(base_build)}</code>'
+                 if base_build else "") + "</h3>")
+            for s in scenes:
+                A(f'<div class="card"><table><thead><tr><th>{s}</th>')
+                for k in kbps:
+                    A(f"<th>{k} kbps</th>")
+                A("</tr></thead><tbody>")
+                for c in crfs:
+                    A(f'<tr><td class="scene">CRF {c}</td>')
+                    for k in kbps:
+                        r = get(ob, s, c, k, pace)
+                        br = get(base_build, s, c, k, pace) if base_build else None
+                        A(cell_html(r, br, target))
+                    A("</tr>")
+                A("</tbody></table></div>")
+
+            # worst-scene pivot for this build+pace
+            A('<div class="card"><table><thead><tr><th>CRF \\ kbps</th>')
             for k in kbps:
-                A(cell(get(s, c, k), target))
-            A("</tr>")
-        A("</tbody></table></div>")
+                A(f"<th>{k}</th>")
+            A("</tr></thead><tbody>")
+            for c in crfs:
+                A(f'<tr><td class="scene">{c}</td>')
+                for k in kbps:
+                    vals = [get(ob, s, c, k, pace) for s in scenes]
+                    vals = [v for v in vals if v]
+                    if not vals:
+                        A('<td class="pending">—</td>')
+                        continue
+                    w = min(v["fps"] for v in vals)
+                    col = css(grad(w, target))
+                    bvals = [get(base_build, s, c, k, pace) for s in scenes] \
+                        if base_build else []
+                    bvals = [v for v in bvals if v]
+                    bw = min(v["fps"] for v in bvals) if bvals else None
+                    d = fmt_delta({"fps": w}, {"fps": bw}) if bw else None
+                    sub = f'<div class="sub-m">'
+                    if bw:
+                        sub += f'base {bw:.1f} · '
+                    if d:
+                        sub += html.escape(d)
+                    sub += '</div>'
+                    A(f'<td><div class="fps" style="color:{col}">{w:.1f}</div>{sub}</td>')
+                A("</tr>")
+            A("</tbody></table>")
+            A('<div class="note">Each cell = worst scene fps for this '
+              'configuration (the pipeline-limiting cell).</div></div>')
 
-    # ---- worst-case pivot ------------------------------------------------
-    A("<h2>Worst scene per configuration (the limiting cell)</h2>")
-    A('<div class="card"><table><thead><tr><th>CRF \\ kbps</th>')
-    for k in kbps:
-        A(f"<th>{k}</th>")
-    A("</tr></thead><tbody>")
-    for c in crfs:
-        A(f'<tr><td class="scene">{c}</td>')
-        for k in kbps:
-            w = worst.get((c, k))
-            if w is None:
-                A('<td class="pending">—</td>')
-            else:
-                A(f'<td><div class="fps {cls(w, target)}">'
-                  f"{w:.1f}</div></td>")
-        A("</tr>")
-    A("</tbody></table>")
-    A('<div class="note">Each cell is the minimum fps across scenes — '
-      "the configuration that limits the pipeline. Aim for ≥ %d everywhere.</div>"
-      "</div>" % int(target))
-
-    # ---- metadata / methodology -----------------------------------------
+    # methodology
     meta = []
     if threads:
         meta.append(f"threads={threads}")
@@ -204,7 +272,9 @@ def main():
     A("<br>Scenes are pre-generated I420 dumps (<code>WUPBENCH_DUMP</code>/"
       "<code>WUPBENCH_LOAD</code>) so timing contains encoder work only. "
       "Wall time is sampled after <code>x264_encoder_close</code> drains "
-      "the frame-thread workers.")
+      "the frame-thread workers. A fps lock paces submissions in real "
+      "time — achieved fps below the lock means the encoder cannot "
+      "sustain it.")
     A("<br><br>Encoder-only numbers: on the live Pi the same SoC also runs "
       "KMS/EGL capture (~10–25 ms/frame), the UDP sender and the attached "
       "thin client's decode. Sustained 60 fps end-to-end requires encoder "
@@ -212,7 +282,8 @@ def main():
     A("</div>")
 
     A("""<div class="legend">
-      <span><b>fps</b> sustained encode throughput</span>
+      <span><b>fps</b> sustained encode throughput (color = vs target)</span>
+      <span><b>×N / %</b> speedup and improvement vs baseline build</span>
       <span><b>cpu%</b> process CPU during encode</span>
       <span><b>Mb/s</b> output bitrate</span>
       <span><b>p99 ms</b> submit→output latency, 99th percentile</span>
@@ -220,8 +291,16 @@ def main():
 
     with open(out_path, "w") as f:
         f.write("\n".join(parts))
-    print(f"wrote {out_path}: {len(data)} cells, "
-          f"{len(scenes)} scenes × {len(crfs)} CRF × {len(kbps)} kbps")
+    print(f"wrote {out_path}: {len(data)} cells, builds={builds}, "
+          f"paces={paces}, {len(scenes)} scenes x {len(crfs)} CRF x "
+          f"{len(kbps)} kbps")
+
+
+def load_all(paths):
+    data = OrderedDict()
+    for p in paths:
+        data.update(load(p))
+    return data
 
 
 if __name__ == "__main__":

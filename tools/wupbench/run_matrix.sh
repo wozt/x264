@@ -8,13 +8,17 @@
 #   WUPBENCH_LOADDIR  directory containing scene-<name>.raw dumps
 #                    (created with WUPBENCH_DUMP). If unset, scenes are
 #                    generated procedurally (slower, pollutes perf).
+#   WUPBENCH_BUILD    build label written to the CSV  (default "build")
+#   WUPBENCH_PACE     real-time fps lock: 0=unthrottled, 30, 60…
+#                    (default 0)
 #   WUPBENCH_SCENES   space-separated scene list (default: all six)
 #   WUPBENCH_CRFS     space-separated CRF list   (default: 1 5 12 18)
-#   WUPBENCH_KBPS     space-separated kbps list  (default: 1000..8000)
+#   WUPBENCH_KBPS     space-separated kbps list
+#                    (default: 1000 2000 4000 6000 8000 10000)
 #
-# Output CSV columns: scene,crf,kbps,frames,fps,p99_ms,cpu_pct,mbit_s
-# One header line, then one row per run. Append-friendly: safe to run
-# several times and concatenate (skip duplicate header rows downstream).
+# Output CSV columns:
+#   build,scene,crf,kbps,pace,frames,fps,p99_ms,cpu_pct,mbit_s
+# One header line, then one row per run. Append-friendly.
 
 set -eu
 
@@ -22,25 +26,29 @@ BIN=${1:?usage: run_matrix.sh <wupbench> [frames] [threads]}
 FRAMES=${2:-200}
 THREADS=${3:-4}
 
+BUILD=${WUPBENCH_BUILD:-build}
+PACE=${WUPBENCH_PACE:-0}
+
 SCENES=${WUPBENCH_SCENES:-"still desktop scroll motion noise video"}
 CRFS=${WUPBENCH_CRFS:-"1 5 12 18"}
-KBPS=${WUPBENCH_KBPS:-"1000 2000 4000 6000 8000"}
+KBPS=${WUPBENCH_KBPS:-"1000 2000 4000 6000 8000 10000"}
 
-echo "scene,crf,kbps,frames,fps,p99_ms,cpu_pct,mbit_s"
+echo "build,scene,crf,kbps,pace,frames,fps,p99_ms,cpu_pct,mbit_s"
 
 for s in $SCENES; do
   for c in $CRFS; do
     for k in $KBPS; do
       if [ -n "${WUPBENCH_LOADDIR:-}" ]; then
         out=$(WUPBENCH_LOAD="$WUPBENCH_LOADDIR/scene-$s.raw" \
-              "$BIN" "$s" "$FRAMES" "$THREADS" "$c" "$k" 2>/dev/null)
+              "$BIN" "$s" "$FRAMES" "$THREADS" "$c" "$k" "" "$PACE" 2>/dev/null)
       else
-        out=$("$BIN" "$s" "$FRAMES" "$THREADS" "$c" "$k" 2>/dev/null)
+        out=$("$BIN" "$s" "$FRAMES" "$THREADS" "$c" "$k" "" "$PACE" 2>/dev/null)
       fi
       # wupbench line:
       #   video   n= 203  fps=169.5  enc_ms avg= 0.02 p50= 0.02 p95= 0.03
       #   p99= 0.04 max=  0.04    5.20 Mbit/s  cpu= 275%
-      echo "$out" | awk -v scene="$s" -v crf="$c" -v kbps="$k" '
+      echo "$out" | awk -v b="$BUILD" -v scene="$s" -v crf="$c" \
+                    -v kbps="$k" -v pace="$PACE" '
         {
           n=""; fps=""; p99=""; mbit=""; cpu=""
           for (i = 1; i <= NF; i++) {
@@ -52,8 +60,8 @@ for s in $SCENES; do
           }
           gsub(/%/,"",cpu)
           # p99 is printed in seconds by wupbench -> convert to ms
-          printf "%s,%s,%s,%s,%.2f,%.1f,%s,%.2f\n",
-                 scene,crf,kbps,n,fps,p99*1000,cpu,mbit
+          printf "%s,%s,%s,%s,%s,%s,%.2f,%.1f,%s,%.2f\n",
+                 b,scene,crf,kbps,pace,n,fps,p99*1000,cpu,mbit
         }'
     done
   done

@@ -16,6 +16,7 @@
  *   crf      x264 CRF                                   (default 23)
  *   kbps     VBV cap                                    (default 6000)
  *   extra    extra "key=value:key=value" x264 options   (default none)
+ *   pace     real-time submission lock in fps (0 = unthrottled, default)
  *
  * Metrics per scene: frames, wall fps, encode ms
  * (avg/p50/p95/p99/min/max), output Mbit/s, process CPU%.
@@ -193,7 +194,7 @@ static int cmp_dbl(const void *a, const void *b) {
 }
 
 static int run_scene(const scene_t *sc, int frames, int threads, float crf,
-                     int kbps, const char *extra) {
+                     int kbps, const char *extra, int pace_fps) {
     x264_param_t p;
     x264_param_default_preset(&p, "veryfast", "zerolatency");
     static const char *drc[][2] = {
@@ -219,9 +220,10 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
         }
     }
     p.i_width = W; p.i_height = H; p.i_csp = X264_CSP_I420;
-    p.i_fps_num = 60; p.i_fps_den = 1;
+    p.i_fps_num = pace_fps > 0 ? pace_fps : 60; p.i_fps_den = 1;
     p.rc.i_rc_method = X264_RC_CRF; p.rc.f_rf_constant = crf;
-    p.rc.i_vbv_max_bitrate = kbps; p.rc.i_vbv_buffer_size = kbps / 60;
+    p.rc.i_vbv_max_bitrate = kbps;
+    p.rc.i_vbv_buffer_size = kbps / p.i_fps_num;
     p.i_log_level = X264_LOG_ERROR;
     x264_param_apply_profile(&p, "high");
 
@@ -270,6 +272,17 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
 
     double t_wall0 = now_s(), t_cpu0 = cpu_s();
     for (int f = 0; f < frames; f++) {
+        /* real-time pacing: submit frame f at t0 + f/pace_fps. If the
+         * encoder cannot keep up the submission slips and achieved fps
+         * plus latency expose it. */
+        if (pace_fps > 0) {
+            double target = t_wall0 + (double)f / pace_fps;
+            double wait = target - now_s();
+            if (wait > 0) {
+                struct timespec ts = { (time_t)wait, (long)((wait - (time_t)wait) * 1e9) };
+                nanosleep(&ts, NULL);
+            }
+        }
         memcpy(frame, raw + (size_t)f * FSZ, FSZ);
         x264_picture_t *pic = &pics[f % RING];
         memcpy(pic->img.plane[0], frame, FW);
@@ -330,11 +343,12 @@ int main(int argc, char **argv) {
     float crf = argc > 4 ? (float)atof(argv[4]) : 23.f;
     int kbps = argc > 5 ? atoi(argv[5]) : 6000;
     const char *extra = argc > 6 ? argv[6] : "";
+    int pace = argc > 7 ? atoi(argv[7]) : 0;
 
     int rc = 0;
     for (size_t i = 0; i < NSCENES; i++) {
         if (strcmp(scene, "all") && strcmp(scene, scenes[i].name)) continue;
-        rc |= run_scene(&scenes[i], frames, threads, crf, kbps, extra);
+        rc |= run_scene(&scenes[i], frames, threads, crf, kbps, extra, pace);
     }
     return rc;
 }
