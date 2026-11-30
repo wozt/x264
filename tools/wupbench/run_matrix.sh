@@ -17,7 +17,7 @@
 #                    (default: 1000 2000 4000 6000 8000 10000)
 #
 # Output CSV columns:
-#   build,scene,crf,kbps,pace,frames,fps,p99_ms,cpu_pct,mbit_s
+#   build,scene,crf,kbps,pace,threads,frames,fps,p99_ms,cpu_pct,mbit_s
 # One header line, then one row per run. Append-friendly.
 
 set -eu
@@ -33,7 +33,7 @@ SCENES=${WUPBENCH_SCENES:-"still desktop scroll motion noise video"}
 CRFS=${WUPBENCH_CRFS:-"1 5 12 18"}
 KBPS=${WUPBENCH_KBPS:-"1000 2000 4000 6000 8000 10000"}
 
-echo "build,scene,crf,kbps,pace,frames,fps,p99_ms,cpu_pct,mbit_s"
+echo "build,scene,crf,kbps,pace,threads,frames,fps,p99_ms,cpu_pct,mbit_s"
 
 for s in $SCENES; do
   for c in $CRFS; do
@@ -48,11 +48,12 @@ for s in $SCENES; do
       #   video   n= 203  fps=169.5  enc_ms avg= 0.02 p50= 0.02 p95= 0.03
       #   p99= 0.04 max=  0.04    5.20 Mbit/s  cpu= 275%
       echo "$out" | awk -v b="$BUILD" -v scene="$s" -v crf="$c" \
-                    -v kbps="$k" -v pace="$PACE" '
+                    -v kbps="$k" -v pace="$PACE" -v th="$THREADS" '
         {
           n=""; fps=""; p99=""; mbit=""; cpu=""
           for (i = 1; i <= NF; i++) {
             if ($i == "n=")         n=$(i+1)
+            else if ($i == "fps=")  fps=$(i+1)
             else if ($i ~ /^fps=/)   fps=substr($i,5)
             else if ($i == "p99=")   p99=$(i+1)
             else if ($i ~ /Mbit\/s/) mbit=$(i-1)
@@ -60,8 +61,8 @@ for s in $SCENES; do
           }
           gsub(/%/,"",cpu)
           # p99 is printed in seconds by wupbench -> convert to ms
-          printf "%s,%s,%s,%s,%s,%s,%.2f,%.1f,%s,%.2f\n",
-                 b,scene,crf,kbps,pace,n,fps,p99*1000,cpu,mbit
+          printf "%s,%s,%s,%s,%s,%s,%s,%.2f,%.1f,%s,%.2f\n",
+                 b,scene,crf,kbps,pace,th,n,fps,p99*1000,cpu,mbit
         }'
     done
   done
