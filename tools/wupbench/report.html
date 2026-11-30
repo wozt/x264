@@ -50,10 +50,12 @@
 <main>
   <h1>WUP x264 encoder — Raspberry Pi 4 benchmark</h1>
   <div class="sub">
-    Target: 854×480 I420, 59.94 fps, GamePad-compatible DRH bitstream,
+    Pipeline target: <b>capture 1280×720 @ 60 fps → scale → encode
+    854×480 @ 59.94 fps</b> I420, GamePad-compatible DRH bitstream,
     <code>veryfast+zerolatency</code>, CABAC, High profile, CRF 23 / VBV 6000 kbps.
     Encoder: <code>wup-x264</code> (videolan @ b35605ace + drh-mode patch).
     Metric that matters: sustained encode fps per scene (goal ≥ 60) and CPU%.
+    The encoder runs on the same Pi4 as capture + EGL + network — leave headroom.
   </div>
 
   <h2>Encoder configurations</h2>
@@ -94,7 +96,20 @@
     Reproduce: <code>./configure --enable-static --disable-cli
     --disable-opencl --bit-depth=8 && make libx264.a &&
     cc -O2 -I. tools/wupbench.c libx264.a -lm -lpthread -o wupbench &&
-    ./wupbench all 300 &lt;threads&gt; 23 6000</code>
+    ./wupbench all 300 &lt;threads&gt; 23 6000</code><br><br>
+    <b>Bench fix (2026-11-30):</b> earlier revisions measured wall time before
+    the frame-thread workers drained — fps was overstated on async builds and
+    understated where scene generation leaked into the timed region. The drain
+    now submits NULL until the encoder is idle and wall/CPU are sampled after
+    <code>x264_encoder_close</code>. Rows measured before this fix are
+    superseded. <code>WUPBENCH_DUMP</code>/<code>WUPBENCH_LOAD</code> allow
+    pre-generated I420 dumps (kept on tmpfs) so perf profiles contain only
+    encoder samples.<br><br>
+    <b>System caveat:</b> these are encoder-only numbers. On the live Pi the
+    same CPU also runs KMS/EGL capture (~10–25 ms/frame), the UDP sender and —
+    when the thin client is attached — the client's decode load was observed
+    stealing CPU. Sustained 60 fps end-to-end needs encoder headroom plus the
+    capture path staying under budget.
   </div>
 </main>
 
@@ -105,14 +120,16 @@
  * Config keys: baseline | fork | fork-t4 | fork-t8 | fork-opt…
  *--------------------------------------------------------------------- */
 const RUNS = [
-  // Pi 4, wup-baseline branch, default configure flags
-  // (-O3 -ffast-math -fno-tree-vectorize), 2026-11-30
-  { cfg:"fork-t4", scene:"still",   fps:115.0, p99:0.06, cpu:162, mbit:0.02 },
-  { cfg:"fork-t4", scene:"desktop", fps:100.3, p99:0.06, cpu:169, mbit:1.20 },
-  { cfg:"fork-t4", scene:"scroll",  fps: 93.8, p99:0.07, cpu:176, mbit:0.30 },
-  { cfg:"fork-t4", scene:"motion",  fps: 38.2, p99:0.11, cpu:136, mbit:0.46 },
-  { cfg:"fork-t4", scene:"noise",   fps: 52.8, p99:0.11, cpu:192, mbit:4.43 },
-  { cfg:"fork-t4", scene:"video",   fps: 32.5, p99:0.16, cpu:129, mbit:0.87 },
+  // Pi 4, optimization/cortex-a72, -O3 -mcpu=cortex-a72, 200 frames/scene,
+  // 2026-11-30 — measured with fixed drain (see methodology note)
+  { cfg:"fork-t4", scene:"still",   fps:220.3, p99:20, cpu:269, mbit:0.04 },
+  { cfg:"fork-t4", scene:"desktop", fps:203.9, p99:20, cpu:275, mbit:2.67 },
+  { cfg:"fork-t4", scene:"scroll",  fps:170.4, p99:30, cpu:239, mbit:0.60 },
+  { cfg:"fork-t4", scene:"motion",  fps:165.3, p99:30, cpu:270, mbit:2.10 },
+  { cfg:"fork-t4", scene:"noise",   fps:117.8, p99:40, cpu:347, mbit:10.33 },
+  { cfg:"fork-t4", scene:"video",   fps:169.5, p99:40, cpu:275, mbit:5.20 },
+  { cfg:"fork-t1", scene:"video",   fps: 78.9, p99:20, cpu:100, mbit:2.47 },
+  { cfg:"fork-t8", scene:"video",   fps:171.4, p99:70, cpu:291, mbit:5.12 },
 ];
 
 const CONFIGS = [
@@ -127,7 +144,7 @@ const CONFIGS = [
   { key:"fork-t4", label:"fork + threads=4",
     src:"wup-baseline + WUPSTREAM_X264 frame threading (validated on Pi4)",
     params:"threads=4, sliced-threads=0, bframes=0, rc-lookahead=0, sync-lookahead=0",
-    flags:"configure defaults" },
+    flags:"-O3 -mcpu=cortex-a72 (NEON asm, 16 aarch64 objects, runtime dispatch)" },
   { key:"fork-t8", label:"fork + threads=8",
     src:"wup-baseline + threads=8 (oversubscription test)",
     params:"threads=8, sliced-threads=0",
@@ -197,8 +214,11 @@ ti.textContent = `Bar scale: 0–${maxFps.toFixed(0)} fps. Green ≥ ${TARGET_FP
 chart.appendChild(ti);
 
 document.getElementById("run-info").textContent =
-  "Last update: 2026-11-30 — Pi4 baseline measured on wup-baseline " +
-  "(videolan b35605ace + drh patch, configure defaults, threads=4).";
+  "Last update: 2026-11-30 — Pi4, optimization/cortex-a72, " +
+  "-O3 -mcpu=cortex-a72, threads=4, 200 frames/scene, corrected drain. " +
+  "Encoder alone exceeds 60 fps on every scene; noise is the heaviest " +
+  "(117.8 fps, 347% CPU). Remaining work: end-to-end 720p60→480p60 validation " +
+  "with capture+network+client decode sharing the SoC.";
 </script>
 </body>
 </html>

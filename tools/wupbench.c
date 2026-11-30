@@ -28,6 +28,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <sys/resource.h>
 
@@ -233,7 +237,30 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
     }
     x264_picture_t out;
     x264_picture_init(&out);
-    uint8_t *frame = malloc(FSZ);
+    uint8_t *raw = malloc((size_t)frames * FSZ);
+    if (!raw) { fprintf(stderr, "frame buffer alloc failed\n"); return 1; }
+    const char *dump = getenv("WUPBENCH_DUMP");
+    const char *load = getenv("WUPBENCH_LOAD");
+    if (load) {
+        int fd = open(load, O_RDONLY);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) < 0 ||
+            (size_t)st.st_size < (size_t)frames * FSZ) {
+            fprintf(stderr, "cannot load %s\n", load); return 1;
+        }
+        void *mp = mmap(NULL, (size_t)frames * FSZ, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mp == MAP_FAILED) { fprintf(stderr, "mmap %s failed\n", load); return 1; }
+        memcpy(raw, mp, (size_t)frames * FSZ);
+        munmap(mp, (size_t)frames * FSZ);
+        close(fd);
+    } else {
+        for (int f = 0; f < frames; f++) sc->fn(raw + (size_t)f * FSZ, f);
+        if (dump) {
+            FILE *fp = fopen(dump, "wb");
+            if (fp) { fwrite(raw, FSZ, frames, fp); fclose(fp); }
+        }
+    }
+    uint8_t *frame = malloc(FSZ);   /* staging copy for the encoder */
     /* Per-output-frame latency: time between submitting pts N and the
      * encoder returning its bitstream. With frame threading the encode
      * call itself returns early, so call-duration is meaningless. */
@@ -243,7 +270,7 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
 
     double t_wall0 = now_s(), t_cpu0 = cpu_s();
     for (int f = 0; f < frames; f++) {
-        sc->fn(frame, f);
+        memcpy(frame, raw + (size_t)f * FSZ, FSZ);
         x264_picture_t *pic = &pics[f % RING];
         memcpy(pic->img.plane[0], frame, FW);
         memcpy(pic->img.plane[1], frame + FW, CW);
@@ -256,14 +283,27 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
             lat[nlat++] = now_s() - submitted[out.i_pts];
         for (int i = 0; i < nnal; i++) outbytes += nal[i].i_payload;
     }
-    /* drain the pipeline */
-    for (int i = 0; i < RING + 4; i++) {
+    /* drain the pipeline: keep submitting NULL until the encoder has
+     * emitted every queued frame (several consecutive empty returns) */
+    int idle = 0;
+    while (idle < threads + 4) {
         x264_nal_t *nal; int nnal = 0;
-        x264_encoder_encode(enc, &nal, &nnal, NULL, &out);
-        if (out.i_pts >= 0 && (size_t)out.i_pts < frames + RING + 16)
-            lat[nlat++] = now_s() - submitted[out.i_pts];
-        for (int j = 0; j < nnal; j++) outbytes += nal[j].i_payload;
+        x264_picture_t *op = &out;
+        memset(op, 0, sizeof *op); op->i_pts = -1;
+        x264_encoder_encode(enc, &nal, &nnal, NULL, op);
+        int got = 0;
+        if (op->i_pts >= 0 && (size_t)op->i_pts < frames + RING + 16) {
+            lat[nlat++] = now_s() - submitted[op->i_pts];
+            got = 1;
+        }
+        for (int j = 0; j < nnal; j++) { outbytes += nal[j].i_payload; got = 1; }
+        idle = got ? 0 : idle + 1;
+        if (nlat >= (size_t)frames && idle >= threads + 2) break;
+        if (nlat >= (size_t)frames + RING + 8) break;
     }
+    /* encoder_close flushes and joins the frame-thread workers — that
+     * tail latency is part of the real encode cost */
+    x264_encoder_close(enc);
     double wall = now_s() - t_wall0, cpu = cpu_s() - t_cpu0;
 
     qsort(lat, nlat, sizeof(double), cmp_dbl);
@@ -277,8 +317,8 @@ static int run_scene(const scene_t *sc, int frames, int threads, float crf,
 
     for (int i = 0; i < RING; i++) x264_picture_clean(&pics[i]);
     free(pics);
-    x264_encoder_close(enc);
     free(submitted);
+    free(raw);
     free(frame); free(lat);
     return 0;
 }
