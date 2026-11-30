@@ -12,9 +12,10 @@
 #   WUPBENCH_PACE     real-time fps lock: 0=unthrottled, 30, 60…
 #                    (default 0)
 #   WUPBENCH_SCENES   space-separated scene list (default: all six)
-#   WUPBENCH_CRFS     space-separated CRF list   (default: 1 5 12 18)
+#   WUPBENCH_CRFS     space-separated CRF list
+#                    (default: "12 18" — see RECOMMENDED_PROFILE.md)
 #   WUPBENCH_KBPS     space-separated kbps list
-#                    (default: 1000 2000 4000 6000 8000 10000)
+#                    (default: "2000 4000" — see RECOMMENDED_PROFILE.md)
 #
 # Output CSV columns:
 #   build,scene,crf,kbps,pace,threads,frames,fps,p99_ms,cpu_pct,mbit_s
@@ -30,8 +31,8 @@ BUILD=${WUPBENCH_BUILD:-build}
 PACE=${WUPBENCH_PACE:-0}
 
 SCENES=${WUPBENCH_SCENES:-"still desktop scroll motion noise video"}
-CRFS=${WUPBENCH_CRFS:-"1 5 12 18"}
-KBPS=${WUPBENCH_KBPS:-"1000 2000 4000 6000 8000 10000"}
+CRFS=${WUPBENCH_CRFS:-"12 18"}
+KBPS=${WUPBENCH_KBPS:-"2000 4000"}
 
 echo "build,scene,crf,kbps,pace,threads,frames,fps,p99_ms,cpu_pct,mbit_s"
 
